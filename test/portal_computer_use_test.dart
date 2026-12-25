@@ -16,6 +16,10 @@ class FakeTransport implements PortalTransport {
   final closedControllers = <String, StreamController<void>>{};
   int devices = 3;
   String? failAt;
+
+  /// This method waits until its request is cancelled.
+  String? hangAt;
+  Completer<void> hanging = Completer();
   String? uri;
   int sessionsClosed = 0;
   int monitorsClosed = 0;
@@ -39,9 +43,15 @@ class FakeTransport implements PortalTransport {
     String interface,
     String method,
     List<DBusValue> arguments,
-    Map<String, DBusValue> options,
-  ) async {
+    Map<String, DBusValue> options, {
+    Future<void>? cancel,
+  }) async {
     requests.add('$interface.$method');
+    if (method == hangAt) {
+      hanging.complete();
+      await cancel;
+      throw PortalRequestCancelled(method);
+    }
     beforeReply?.call(method);
     if (method == failAt) throw PortalResponseException(method, 1);
     return switch (method) {
@@ -83,8 +93,9 @@ class FakeTransport implements PortalTransport {
 
   @override
   Future<String> createStateMonitor(
-    void Function(String monitor, Map<String, DBusValue> state) onState,
-  ) async {
+    void Function(String monitor, Map<String, DBusValue> state) onState, {
+    Future<void>? cancel,
+  }) async {
     requests.add('Inhibit.CreateMonitor');
     if (monitorFails) throw StateError('No Inhibit portal');
     _onState = onState;
@@ -868,6 +879,35 @@ void main() {
       expect(shot!.mimeType, 'image/png');
       expect(shot.bytes, pngHeader(2048, 1536));
     });
+  });
+
+  test('stop cancels pending consent and permits a new start', () async {
+    transport.hangAt = 'Start';
+    final started = expectLater(portal.start(), throwsStateError);
+    await transport.hanging.future;
+    await portal.stop();
+    await started;
+    expect(portal.isActive, isFalse);
+    expect(transport.sessionsClosed, 1);
+    expect(transport.monitorsClosed, 1);
+    expect(transport.clientsClosed, 0);
+
+    transport.hangAt = null;
+    await portal.start();
+    expect(portal.isActive, isTrue);
+  });
+
+  test('close cancels pending consent, then closes the client', () async {
+    transport.hangAt = 'Start';
+    final started = expectLater(portal.start(), throwsStateError);
+    await transport.hanging.future;
+    final first = portal.close(), second = portal.close();
+    expect(identical(first, second), isTrue);
+    await expectLater(portal.start(), throwsStateError);
+    await first;
+    await started;
+    expect(transport.sessionsClosed, 1);
+    expect(transport.clientsClosed, 1);
   });
 
   test('close is idempotent and prevents new requests', () async {

@@ -1,3 +1,7 @@
+## 1.1.0
+
+- `PortalComputerUse.stop()` and `close()` cancel a pending `start()`: they dismiss the desktop's consent dialog, and `start()` fails with a `StateError`. Before, both failed until the user answered the dialog or it timed out.
+
 ## 1.0.1
 
 - Flutter 3.50 compatability

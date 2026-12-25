@@ -54,6 +54,11 @@ class PortalComputerUse implements Computer {
   bool _disposed = false;
   Future<void>? _closing;
   bool _starting = false;
+
+  /// Complete when stop() or close() cancels the current start(), and when
+  /// that start() and its cleanup end.
+  Completer<void> _startCancel = Completer();
+  Completer<void> _startDone = Completer();
   PortalSessionEnd? _startAbort;
   Future<void>? _ending;
   int? _streamNode;
@@ -103,7 +108,9 @@ class PortalComputerUse implements Computer {
   Stream<PortalSessionEnd> get ended => _ended.stream;
 
   void _checkOpen() {
-    if (_disposed) throw StateError('Portal client is closed');
+    if (_disposed || _closing != null) {
+      throw StateError('Portal client is closed');
+    }
   }
 
   /// Request keyboard, pointer, and one monitor. Call from a user action.
@@ -111,6 +118,9 @@ class PortalComputerUse implements Computer {
   /// if the screen locks before approval, or with
   /// [PortalLockMonitorUnavailable] when [requireLockMonitor] is set and the
   /// desktop cannot report locks.
+  ///
+  /// [stop] and [close] cancel a pending start: they dismiss the consent
+  /// dialog, and this future fails with a [StateError].
   Future<void> start({String parentWindow = ''}) async {
     _checkOpen();
     if (_starting || _session != null) {
@@ -118,9 +128,12 @@ class PortalComputerUse implements Computer {
     }
     _starting = true;
     _startAbort = null;
+    final cancel = (_startCancel = Completer()).future;
+    _startDone = Completer();
     try {
       await _ending;
       await _closeFrames();
+      _checkStartAbort();
       final identity = _identity = Object();
       await _startMonitor(identity);
       _checkStartAbort();
@@ -129,7 +142,7 @@ class PortalComputerUse implements Computer {
             'session_handle_token': DBusString(
               'nutdart_session_${DateTime.now().microsecondsSinceEpoch}',
             ),
-          });
+          }, cancel: cancel);
       final path = created['session_handle']!.asString();
       _session = path;
       _closed = _transport
@@ -146,18 +159,23 @@ class PortalComputerUse implements Computer {
         'SelectDevices',
         [session],
         {'types': const DBusUint32(3)},
+        cancel: cancel,
       );
       await _transport.request(
         'ScreenCast',
         'SelectSources',
         [session],
         {'types': const DBusUint32(1), 'multiple': const DBusBoolean(false)},
+        cancel: cancel,
       );
       _checkStartAbort();
-      final result = await _transport.request('RemoteDesktop', 'Start', [
-        session,
-        DBusString(parentWindow),
-      ], {});
+      final result = await _transport.request(
+        'RemoteDesktop',
+        'Start',
+        [session, DBusString(parentWindow)],
+        {},
+        cancel: cancel,
+      );
       final devices = result['devices']?.asUint32() ?? 0;
       if ((devices & 3) != 3) {
         throw StateError(
@@ -184,10 +202,12 @@ class PortalComputerUse implements Computer {
       _size = Size(width, height);
     } catch (_) {
       await _endSession(PortalSessionEnd.stopped);
+      if (_startCancel.isCompleted) _checkStartAbort();
       rethrow;
     } finally {
       _starting = false;
       _startAbort = null;
+      _startDone.complete();
     }
   }
 
@@ -203,8 +223,10 @@ class PortalComputerUse implements Computer {
     try {
       monitor = await _transport.createStateMonitor(
         (_, state) => _onState(identity, state),
+        cancel: _startCancel.future,
       );
     } catch (error) {
+      if (_startCancel.isCompleted) rethrow;
       if (requireLockMonitor) throw PortalLockMonitorUnavailable(error);
       return;
     }
@@ -586,11 +608,17 @@ class PortalComputerUse implements Computer {
     }
   }
 
-  /// End the control session and keep the client for a later [start].
+  /// Cancel the pending [start]. Completes after its cleanup, never fails.
+  Future<void> _cancelStart() {
+    _startAbort ??= PortalSessionEnd.stopped;
+    if (!_startCancel.isCompleted) _startCancel.complete();
+    return _startDone.future;
+  }
+
+  /// End the control session, or cancel a pending [start], and keep the client
+  /// for a later [start].
   Future<void> stop() {
-    if (_starting) {
-      return Future.error(StateError('Wait for start() before stopping'));
-    }
+    if (_starting) return _cancelStart();
     return _endSession(PortalSessionEnd.stopped);
   }
 
@@ -641,18 +669,12 @@ class PortalComputerUse implements Computer {
     if (wasActive && !_ended.isClosed) _ended.add(reason);
   }
 
-  /// Release consent and close the bus connection. Safe to call more than once.
-  Future<void> close() {
-    if (_starting) {
-      return Future.error(
-        StateError('Wait for start() before closing the client'),
-      );
-    }
-    return _closing ??= _close();
-  }
+  /// Release consent, cancel a pending [start], and close the bus connection.
+  /// Safe to call more than once.
+  Future<void> close() => _closing ??= _close();
 
   Future<void> _close() async {
-    if (_disposed) return;
+    if (_starting) await _cancelStart();
     _disposed = true;
     await _endSession(PortalSessionEnd.stopped);
     await _transport.close();

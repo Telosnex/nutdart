@@ -10,12 +10,15 @@ const portalInterface = 'org.freedesktop.portal.';
 
 /// Internal transport seam for deterministic tests without a desktop.
 abstract interface class PortalTransport {
+  /// When [cancel] completes first, closes the request, which dismisses its
+  /// dialog, and throws [PortalRequestCancelled].
   Future<Map<String, DBusValue>> request(
     String interface,
     String method,
     List<DBusValue> arguments,
-    Map<String, DBusValue> options,
-  );
+    Map<String, DBusValue> options, {
+    Future<void>? cancel,
+  });
   Future<int> openPipeWire(String session);
   Future<void> notify(String method, List<DBusValue> arguments);
   Stream<void> closed(String session);
@@ -25,8 +28,9 @@ abstract interface class PortalTransport {
   /// [onState] receives every StateChanged for that handle, including any
   /// that arrive before this future completes.
   Future<String> createStateMonitor(
-    void Function(String monitor, Map<String, DBusValue> state) onState,
-  );
+    void Function(String monitor, Map<String, DBusValue> state) onState, {
+    Future<void>? cancel,
+  });
 
   /// Acknowledge a Query End state within one second of receiving it.
   Future<void> queryEndResponse(String monitor);
@@ -43,11 +47,22 @@ class PortalResponseException implements Exception {
   String toString() => '$method: portal response $code';
 }
 
+/// The client cancelled its own request.
+class PortalRequestCancelled implements Exception {
+  final String method;
+  const PortalRequestCancelled(this.method);
+  @override
+  String toString() => '$method: cancelled';
+}
+
 class DBusPortalTransport implements PortalTransport {
-  final DBusClient _client = DBusClient.session();
+  final DBusClient _client;
   final Duration timeout;
   int _counter = 0;
-  DBusPortalTransport({this.timeout = const Duration(minutes: 3)});
+  DBusPortalTransport({
+    this.timeout = const Duration(minutes: 3),
+    DBusClient? client,
+  }) : _client = client ?? DBusClient.session();
 
   Future<String> _portalOwner() async {
     final owner =
@@ -67,10 +82,17 @@ class DBusPortalTransport implements PortalTransport {
     String interface,
     String method,
     List<DBusValue> arguments,
-    Map<String, DBusValue> options,
-  ) async {
+    Map<String, DBusValue> options, {
+    Future<void>? cancel,
+  }) async {
+    final cancelled = cancel?.then<Never>(
+      (_) => throw PortalRequestCancelled(method),
+    );
+    cancelled?.ignore();
+    Future<T> orCancel<T>(Future<T> future) =>
+        cancelled == null ? future : Future.any([cancelled, future]);
     // Connect and resolve the sender before the signal subscription.
-    final owner = await _portalOwner();
+    final owner = await orCancel(_portalOwner());
     final token = 'nutdart_${++_counter}';
     final sender = _client.uniqueName.substring(1).replaceAll('.', '_');
     final path = '$portalPath/request/$sender/$token';
@@ -104,7 +126,9 @@ class DBusPortalTransport implements PortalTransport {
     try {
       // A bus round trip orders AddMatch before the portal method call.
       // Not Peer.Ping: Flatpak denies it to the bus, Snap to every peer.
-      await _client.getNameOwner(portalName).timeout(timeout);
+      await orCancel(_client.getNameOwner(portalName).timeout(timeout));
+      // Not cancellable: Close has no effect until the portal has made the
+      // request object, which this reply confirms.
       final reply = await _object(portalPath)
           .callMethod('$portalInterface$interface', method, [
             ...arguments,
@@ -117,7 +141,7 @@ class DBusPortalTransport implements PortalTransport {
       if (reply.returnValues.single.asObjectPath().value != path) {
         throw StateError('Portal returned an unexpected request path');
       }
-      final signal = await result;
+      final signal = await orCancel(result);
       final code = signal.values[0].asUint32();
       if (code != 0) throw PortalResponseException(method, code);
       return signal.values[1].asStringVariantDict();
@@ -176,8 +200,9 @@ class DBusPortalTransport implements PortalTransport {
 
   @override
   Future<String> createStateMonitor(
-    void Function(String monitor, Map<String, DBusValue> state) onState,
-  ) async {
+    void Function(String monitor, Map<String, DBusValue> state) onState, {
+    Future<void>? cancel,
+  }) async {
     final owner = await _portalOwner();
     String? handle;
     final early = <(String, Map<String, DBusValue>)>[];
@@ -210,6 +235,7 @@ class DBusPortalTransport implements PortalTransport {
             'nutdart_monitor_${DateTime.now().microsecondsSinceEpoch}',
           ),
         },
+        cancel: cancel,
       );
       // The portal returns this object path as a string (spec erratum).
       final path = result['session_handle']?.asString();
